@@ -369,6 +369,8 @@ install_options = _apply([
     click.option("--open-ports", default="443", show_default=True, callback=_v_ports_csv,
                  help="Порты для VPN-подключений (inbound) через запятую; '' — не открывать."),
     click.option("--upgrade", is_flag=True, help="Дополнительно выполнить apt upgrade."),
+    click.option("--no-swap", is_flag=True,
+                 help="Не создавать swap (по умолчанию создаётся при ОЗУ < 2 ГБ и отсутствии swap)."),
     click.option("--skip-dns-check", is_flag=True, help="Не проверять, что домен указывает на IP сервера."),
     click.option("--self-signed-fallback", is_flag=True,
                  help="Если Let's Encrypt не выдал сертификат — использовать самоподписанный."),
@@ -432,6 +434,7 @@ def _install_params(kw: dict) -> tuple[dict, dict, list[str]]:
         CONN_SSH_PORT=kw["ssh_port"],
         EXTRA_PORTS=" ".join(open_ports),
         UPGRADE=int(kw["upgrade"]),
+        SWAP_MODE="off" if kw["no_swap"] else "auto",
         SKIP_DNS_CHECK=int(kw["skip_dns_check"]),
         SELF_SIGNED_FALLBACK=int(kw["self_signed_fallback"]),
     )
@@ -481,7 +484,8 @@ def install(**kw):
 @install_options
 @click.option("--keep-certs", is_flag=True,
               help="Не удалять сертификат Let's Encrypt (защита от лимитов выпуска при частых переустановках).")
-@click.option("--purge", is_flag=True, help="Также удалить Docker, certbot и все их данные перед установкой.")
+@click.option("--purge", is_flag=True,
+              help="Также удалить Docker, certbot (со всеми данными) и swap avtovpn перед установкой.")
 @click.option("-y", "--yes", is_flag=True, help="Не спрашивать подтверждение.")
 @handle_errors
 def reinstall(**kw):
@@ -502,7 +506,7 @@ def reinstall(**kw):
 @main.command()
 @connection_options
 @click.option("--keep-certs", is_flag=True, help="Не удалять сертификат Let's Encrypt.")
-@click.option("--purge", is_flag=True, help="Также удалить Docker, certbot и все их данные.")
+@click.option("--purge", is_flag=True, help="Также удалить Docker, certbot (со всеми данными) и swap avtovpn.")
 @click.option("-y", "--yes", is_flag=True, help="Не спрашивать подтверждение.")
 @handle_errors
 def uninstall(**kw):

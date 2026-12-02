@@ -29,6 +29,10 @@ readonly CONTAINER=3xui_app
 readonly SERVICE=3xui
 readonly IMAGE=ghcr.io/mhsanaei/3x-ui:latest
 readonly LE_HOOK=/etc/letsencrypt/renewal-hooks/deploy/avtovpn-3xui.sh
+readonly SWAPFILE=/avtovpn.swap
+readonly FSTAB=/etc/fstab
+readonly SWAP_SYSCTL=/etc/sysctl.d/99-avtovpn-swap.conf
+readonly MEMINFO=/proc/meminfo
 
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
 export LC_ALL=C.UTF-8 LANG=C.UTF-8
@@ -50,7 +54,7 @@ fi
 : "${VERBOSE:=0}" "${SERVER_IP:=}" "${DOMAIN:=}" "${PANEL_PORT:=}" "${PANEL_PORT_AUTO:=0}"
 : "${PANEL_PATH:=}" "${PANEL_USER:=}" "${PANEL_PASS:=}" "${LE_EMAIL:=}" "${CONN_SSH_PORT:=22}"
 : "${EXTRA_PORTS:=}" "${UPGRADE:=0}" "${SKIP_DNS_CHECK:=0}" "${SELF_SIGNED_FALLBACK:=0}"
-: "${KEEP_CERTS:=0}" "${PURGE:=0}" "${FORCE_RENEW:=0}"
+: "${KEEP_CERTS:=0}" "${PURGE:=0}" "${FORCE_RENEW:=0}" "${SWAP_MODE:=auto}"
 : "${NEW_DOMAIN:=}" "${NEW_EMAIL:=}" "${NEW_PORT:=}" "${NEW_USER:=}" "${NEW_PASS:=}"
 : "${PORTS_OP:=list}" "${PORTS_LIST:=}"
 CERT_TYPE=${CERT_TYPE:-}
@@ -257,6 +261,81 @@ wait_apt() {
 }
 apt_update()  { wait_apt; retry 3 run apt-get update -q -o DPkg::Lock::Timeout=600; }
 apt_install() { wait_apt; retry 3 run apt-get install "${APT_OPTS[@]}" "$@"; }
+
+# ---------------------------------------------------------------- swap ------
+mem_mb()  { awk '/^MemTotal:/  {print int($2 / 1024)}' "$MEMINFO"; }
+swap_mb() { awk '/^SwapTotal:/ {print int($2 / 1024)}' "$MEMINFO"; }
+
+# Создать и подключить файл подкачки. fallocate не на всех ФС даёт файл,
+# пригодный для swapon, поэтому при неудаче — повтор через dd.
+make_swapfile() {
+  local size=$1 method
+  for method in fallocate dd; do
+    rm -f "$SWAPFILE"
+    if [[ $method == fallocate ]]; then
+      fallocate -l "${size}M" "$SWAPFILE" 2>>"$AV_LOG" || continue
+    else
+      dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size" status=none 2>>"$AV_LOG" || continue
+    fi
+    chmod 600 "$SWAPFILE"
+    if mkswap "$SWAPFILE" >>"$AV_LOG" 2>&1 && swapon "$SWAPFILE" >>"$AV_LOG" 2>&1; then
+      return 0
+    fi
+  done
+  rm -f "$SWAPFILE"
+  return 1
+}
+
+# Серверам с ОЗУ < 2 ГБ без swap добавляем файл подкачки: без него пики памяти
+# (apt, распаковка образа, certbot) приводят к OOM.
+ensure_swap() {
+  step "Проверка памяти и swap"
+  local mem swap size avail
+  mem=$(mem_mb)
+  swap=$(swap_mb)
+  if [[ $SWAP_MODE == off ]]; then
+    info "ОЗУ ${mem} МБ, swap ${swap} МБ — создание swap отключено (--no-swap)"
+    return 0
+  fi
+  if ((swap > 0)); then
+    info "ОЗУ ${mem} МБ, swap уже есть: ${swap} МБ"
+    return 0
+  fi
+  if ((mem >= 2048)); then
+    info "ОЗУ ${mem} МБ — swap не требуется"
+    return 0
+  fi
+  size=$((mem < 1024 ? 2048 : 1024))
+  avail=$(df -Pm / | awk 'NR == 2 {print $4}')
+  if ((avail < size + 1024)); then
+    warn "Мало места на диске (${avail} МБ свободно) — swap не создан"
+    return 0
+  fi
+  if [[ -e $SWAPFILE ]]; then
+    warn "$SWAPFILE уже существует, но не подключён — пропускаю"
+    return 0
+  fi
+  if make_swapfile "$size"; then
+    if ! grep -q "^$SWAPFILE " "$FSTAB" 2>/dev/null; then
+      printf '# avtovpn swap\n%s none swap sw 0 0\n' "$SWAPFILE" >>"$FSTAB"
+    fi
+    echo "vm.swappiness=10" >"$SWAP_SYSCTL"
+    run sysctl -p "$SWAP_SYSCTL" || true
+    info "ОЗУ ${mem} МБ — создан swap $SWAPFILE на ${size} МБ (swappiness=10, подключается при загрузке)"
+  else
+    warn "Не удалось создать swap (возможно, VPS на OpenVZ/LXC не разрешает swap) — продолжаю без него"
+  fi
+}
+
+remove_swap() {
+  [[ -e $SWAPFILE ]] || grep -q "^$SWAPFILE " "$FSTAB" 2>/dev/null || return 0
+  if [[ "$(swapon --show=NAME --noheadings 2>/dev/null || true)" == *"$SWAPFILE"* ]]; then
+    run swapoff "$SWAPFILE" || warn "Не удалось отключить $SWAPFILE"
+  fi
+  rm -f "$SWAPFILE" "$SWAP_SYSCTL"
+  sed -i -e '/^# avtovpn swap$/d' -e "\#^$SWAPFILE #d" "$FSTAB"
+  info "Swap $SWAPFILE удалён"
+}
 
 # ------------------------------------------------------------ firewall ------
 ufw_allow() {
@@ -568,6 +647,8 @@ do_install() {
     die "На сервере работает 3X-UI, установленный без Docker (служба x-ui). Удалите его (x-ui uninstall) и повторите."
   fi
 
+  ensure_swap
+
   step "Обновление списка пакетов"
   apt_update
   if [[ $UPGRADE == 1 ]]; then
@@ -636,6 +717,7 @@ purge_packages() {
   rm -rf /var/lib/docker /var/lib/containerd /etc/apt/sources.list.d/docker.list /etc/apt/keyrings/docker.asc
   if [[ $KEEP_CERTS != 1 ]]; then rm -rf /etc/letsencrypt; fi
   info "Пакеты удалены"
+  remove_swap
 }
 
 do_uninstall() {
@@ -794,6 +876,7 @@ do_status() {
   load_state
   step "Состояние сервера"
   info "ОС: $(. /etc/os-release; echo "$PRETTY_NAME"), $(uptime -p 2>/dev/null || true)"
+  info "Память: ОЗУ $(mem_mb) МБ, доступно $(awk '/^MemAvailable:/ {print int($2 / 1024)}' "$MEMINFO") МБ, swap $(swap_mb) МБ"
   info "Docker: $(docker --version 2>/dev/null || echo 'не установлен')"
   info "Контейнер $CONTAINER: $(docker inspect -f '{{.State.Status}}, запущен {{.State.StartedAt}}' "$CONTAINER" 2>/dev/null || echo 'не найден')"
   info "Сертификат: $CERT_TYPE, действует до $(cert_enddate "$CERT_FILE")"
