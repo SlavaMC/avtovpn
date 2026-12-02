@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "avtovpn"
+version = "1.0.0"
+description = "Установка и управление VPN-панелью 3X-UI на сервере Ubuntu 24.04 по SSH"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "paramiko>=3.4",
+    "click>=8.1",
+    "colorama>=0.4; platform_system == 'Windows'",
+]
+
+[project.scripts]
+avtovpn = "avtovpn.cli:main"
+
+[tool.setuptools]
+packages = ["avtovpn"]
+
+[tool.setuptools.package-data]
+avtovpn = ["remote/*.sh"]
