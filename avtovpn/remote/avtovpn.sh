@@ -56,7 +56,7 @@ fi
 : "${EXTRA_PORTS:=}" "${UPGRADE:=0}" "${SKIP_DNS_CHECK:=0}" "${SELF_SIGNED_FALLBACK:=0}"
 : "${KEEP_CERTS:=0}" "${PURGE:=0}" "${FORCE_RENEW:=0}" "${SWAP_MODE:=auto}"
 : "${NEW_DOMAIN:=}" "${NEW_EMAIL:=}" "${NEW_PORT:=}" "${NEW_USER:=}" "${NEW_PASS:=}"
-: "${PORTS_OP:=list}" "${PORTS_LIST:=}"
+: "${PORTS_OP:=list}" "${PORTS_LIST:=}" "${FIREWALL:=0}" "${FW_OP:=}"
 CERT_TYPE=${CERT_TYPE:-}
 CERT_FILE=${CERT_FILE:-}
 KEY_FILE=${KEY_FILE:-}
@@ -343,15 +343,30 @@ ufw_allow() {
   info "Открыт порт $1 ($2)"
 }
 
-setup_firewall() {
-  step "Настройка firewall (ufw)"
+# Порты, которые слушают процессы панели (x-ui, xray) на внешних адресах: "443/tcp" и т. п.
+panel_listen_ports() {
+  ss -Hlntup 2>/dev/null | awk '
+    $0 ~ /\(\("(xray|x-ui)/ {
+      addr = $5; n = split(addr, a, ":"); port = a[n]
+      host = substr(addr, 1, length(addr) - length(port) - 1)
+      if (host ~ /^(127\.|\[::1\]|\[::ffff:127\.)/) next
+      print port "/" $1
+    }' | sort -u || true
+}
+
+firewall_enable() {
+  step "Включение firewall (ufw)"
   command -v ufw >/dev/null 2>&1 || apt_install ufw
   ufw_allow "$CONN_SSH_PORT/tcp" "SSH"
   ufw_allow "80/tcp" "certbot HTTP-01"
-  ufw_allow "$PANEL_PORT/tcp" "панель 3X-UI"
+  if [[ -n $PANEL_PORT ]]; then ufw_allow "$PANEL_PORT/tcp" "панель 3X-UI"; fi
   local p
   for p in ${EXTRA_PORTS//,/ }; do
     ufw_allow "$p" "VPN inbound"
+  done
+  for p in $(panel_listen_ports); do
+    [[ ${p%%/*} == "$PANEL_PORT" ]] && continue
+    ufw_allow "$p" "слушает 3X-UI"
   done
   if ufw_active; then
     info "ufw уже был включён — правила добавлены"
@@ -361,7 +376,31 @@ setup_firewall() {
     run ufw --force enable
     info "ufw включён: входящие запрещены, кроме перечисленных портов"
   fi
+  info "Порты новых подключений из панели открывайте командой: avtovpn ports open ..."
 }
+
+firewall_disable() {
+  step "Отключение firewall (ufw)"
+  if command -v ufw >/dev/null 2>&1 && ufw_active; then
+    run ufw --force disable
+    info "ufw выключен"
+  else
+    info "ufw не включён"
+  fi
+  local policy
+  policy=$(iptables -S INPUT 2>/dev/null | head -n1 || true)
+  if [[ $policy == "-P INPUT DROP" || $policy == "-P INPUT REJECT" ]]; then
+    warn "В iptables для входящих стоит политика DROP (правила не от ufw) — порты могут оставаться закрытыми"
+  fi
+  info "Все порты сервера открыты: подключения, созданные в панели, доступны сразу"
+  info "Если у хостера есть сетевой firewall (группы безопасности), порты открываются в его панели"
+}
+
+setup_firewall() {
+  if [[ $FIREWALL == 1 ]]; then firewall_enable; else firewall_disable; fi
+}
+
+firewall_state() { if ufw_active; then echo on; else echo off; fi; }
 
 # -------------------------------------------------------------- docker ------
 install_docker_official() {
@@ -633,6 +672,7 @@ emit_results() {
   result CERT_EXPIRES "$(cert_enddate "$CERT_FILE")"
   result VERSION "$(panel_version)"
   result EXTRA_PORTS "$EXTRA_PORTS"
+  result FIREWALL "$(firewall_state)"
 }
 
 # ============================================================ действия ======
@@ -658,7 +698,7 @@ do_install() {
   fi
 
   step "Установка базовых пакетов"
-  apt_install ca-certificates curl gnupg openssl ufw iproute2 procps
+  apt_install ca-certificates curl gnupg openssl iproute2 procps iptables
 
   if port_busy "$PANEL_PORT"; then
     if [[ $PANEL_PORT_AUTO == 1 ]]; then
@@ -882,14 +922,19 @@ do_status() {
   info "Сертификат: $CERT_TYPE, действует до $(cert_enddate "$CERT_FILE")"
   info "Автообновление: certbot.timer — $(systemctl is-active certbot.timer 2>/dev/null || true)"
   step "Firewall"
-  show ufw status
+  if ufw_active; then show ufw status; else info "ufw выключен — все порты открыты"; fi
   verify_panel 0
   emit_results
 }
 
 do_ports() {
   require_root_ubuntu
-  command -v ufw >/dev/null 2>&1 || die "ufw не установлен"
+  if ! ufw_active; then
+    step "Firewall"
+    info "ufw выключен — все порты сервера открыты, открывать их не нужно"
+    info "Включить firewall: avtovpn firewall on"
+    return 0
+  fi
   local p base panel_port
   panel_port=$(state_get PANEL_PORT)
   case $PORTS_OP in
@@ -932,6 +977,23 @@ do_ports() {
   show ufw status verbose
 }
 
+do_firewall() {
+  require_root_ubuntu
+  local ssh_port=$CONN_SSH_PORT
+  if [[ -f $AV_STATE ]]; then load_state; fi
+  CONN_SSH_PORT=$ssh_port
+  case $FW_OP in
+    on)  firewall_enable ;;
+    off) firewall_disable ;;
+    *)   die "Неизвестная операция с firewall: ${FW_OP:-<пусто>}" ;;
+  esac
+  if ufw_active; then
+    step "Правила firewall"
+    show ufw status verbose
+  fi
+  result FIREWALL "$(firewall_state)"
+}
+
 main() {
   touch "$AV_LOG" && chmod 600 "$AV_LOG"
   printf '\n%s ===== avtovpn: %s =====\n' "$(date '+%F %T')" "$ACTION" >>"$AV_LOG"
@@ -946,6 +1008,7 @@ main() {
     reboot)        do_reboot ;;
     status)        do_status ;;
     ports)         do_ports ;;
+    firewall)      do_firewall ;;
     *)             die "Неизвестное действие: ${ACTION:-<пусто>}" ;;
   esac
 }

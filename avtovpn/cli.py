@@ -305,8 +305,14 @@ def _panel_rows(results: dict, password: str | None = None) -> list[tuple[str, s
         ("Путь панели", results.get("PATH", "")),
         ("Версия 3X-UI", results.get("VERSION", "")),
         ("Сертификат", _cert_label(results)),
-        ("Порты для VPN", results.get("EXTRA_PORTS", "") or "не открыты (avtovpn ports open ...)"),
     ]
+    if results.get("FIREWALL") == "on":
+        rows += [
+            ("Firewall", "ufw включён"),
+            ("Порты для VPN", results.get("EXTRA_PORTS", "") or "не открыты (avtovpn ports open ...)"),
+        ]
+    elif results.get("FIREWALL") == "off":
+        rows.append(("Firewall", "выключен, все порты открыты"))
     return rows
 
 
@@ -366,8 +372,11 @@ install_options = _apply([
     click.option("--panel-user", callback=_v_user, help="Логин панели. По умолчанию случайный."),
     click.option("--panel-password", callback=_v_password, help="Пароль панели. По умолчанию случайный."),
     click.option("--email", callback=_v_email, help="E-mail для Let's Encrypt (необязательно)."),
+    click.option("--firewall", is_flag=True,
+                 help="Включить ufw: входящие разрешены только на SSH, 80, порт панели и --open-ports. "
+                      "По умолчанию ufw выключен и все порты открыты."),
     click.option("--open-ports", default="443", show_default=True, callback=_v_ports_csv,
-                 help="Порты для VPN-подключений (inbound) через запятую; '' — не открывать."),
+                 help="С --firewall: порты для VPN-подключений (inbound) через запятую; '' — не открывать."),
     click.option("--upgrade", is_flag=True, help="Дополнительно выполнить apt upgrade."),
     click.option("--no-swap", is_flag=True,
                  help="Не создавать swap (по умолчанию создаётся при ОЗУ < 2 ГБ и отсутствии swap)."),
@@ -435,6 +444,7 @@ def _install_params(kw: dict) -> tuple[dict, dict, list[str]]:
         EXTRA_PORTS=" ".join(open_ports),
         UPGRADE=int(kw["upgrade"]),
         SWAP_MODE="off" if kw["no_swap"] else "auto",
+        FIREWALL=int(kw["firewall"]),
         SKIP_DNS_CHECK=int(kw["skip_dns_check"]),
         SELF_SIGNED_FALLBACK=int(kw["self_signed_fallback"]),
     )
@@ -453,7 +463,8 @@ def _show_install_plan(kw: dict, shown: dict, auto: list[str]) -> None:
         ("Путь панели", mark("path", shown["path"])),
         ("Логин панели", mark("user", shown["user"])),
         ("Пароль панели", "(авто, будет показан в конце)" if "password" in auto else "(задан)"),
-        ("Порты для VPN", ", ".join(kw["open_ports"]) or "—"),
+        ("Firewall", "ufw, открыты порты VPN: " + (", ".join(kw["open_ports"]) or "—")
+                     if kw["firewall"] else "выключен, все порты открыты"),
     ], color="cyan")
     click.echo()
 
@@ -665,6 +676,8 @@ def status(**kw):
 def ports(operation, ports, **kw):
     """Открыть/закрыть порты firewall для VPN-подключений (inbound) или показать правила.
 
+    Нужна, только если firewall включён (install --firewall или avtovpn firewall on).
+
     \b
       avtovpn ports open  -H 203.0.113.10 -u root 8443 2053/udp
       avtovpn ports close -H 203.0.113.10 -u root 8443
@@ -674,6 +687,31 @@ def ports(operation, ports, **kw):
         raise click.UsageError("Укажите хотя бы один порт.")
     with Session(kw) as s:
         s.run("ports", dict(PORTS_OP=operation, PORTS_LIST=" ".join(ports)))
+
+
+@main.command("firewall")
+@connection_options
+@click.argument("operation", type=click.Choice(["on", "off"]))
+@handle_errors
+def cmd_firewall(operation, **kw):
+    """Включить или выключить firewall (ufw) на сервере.
+
+    \b
+    off — ufw выключается, все порты открыты: подключения из панели работают сразу.
+    on  — ufw включается; разрешаются SSH, 80, порт панели, порты из «ports open»
+          и порты, которые панель слушает сейчас. Новые порты потом открывайте
+          командой «avtovpn ports open».
+
+    \b
+      avtovpn firewall off -H 203.0.113.10 -u root
+      avtovpn firewall on  -H 203.0.113.10 -u root
+    """
+    with Session(kw) as s:
+        results = s.run("firewall", dict(FW_OP=operation))
+    if results.get("FIREWALL") == "on":
+        click.secho("\nFirewall включён.", fg="green", bold=True)
+    else:
+        click.secho("\nFirewall выключен, все порты сервера открыты.", fg="green", bold=True)
 
 
 if __name__ == "__main__":
